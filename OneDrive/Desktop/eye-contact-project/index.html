@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>AI Eye Contact Monitor</title>
+    <style>
+        body {
+            font-family: 'Arial', sans-serif;
+            background-color: #f0f2f5;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            margin: 0;
+        }
+
+        h2 { margin-bottom: 10px; color: #333; }
+
+        .container {
+            position: relative;
+            width: 640px;
+            height: 480px;
+            border: 5px solid #333;
+            border-radius: 10px;
+            overflow: hidden;
+            background: #000;
+        }
+
+        /* Mirror the video so it feels natural */
+        video, canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            transform: scaleX(-1); 
+        }
+
+        #status-panel {
+            margin-top: 20px;
+            text-align: center;
+            width: 640px;
+            padding: 15px;
+            background: white;
+            border-radius: 8px;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.1);
+        }
+
+        .status-box {
+            font-size: 18px;
+            font-weight: bold;
+            margin: 5px 0;
+        }
+
+        #warning-msg { color: orange; display: none; }
+        #reject-msg { color: red; display: none; font-size: 24px; }
+        #safe-msg { color: green; }
+        
+        /* Visual Overlay for warnings */
+        .overlay {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            pointer-events: none;
+            border: 0px solid red;
+            transition: border 0.2s;
+            z-index: 10;
+        }
+    </style>
+
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+    <h2>AI Interview Proctoring System</h2>
+
+    <div class="container">
+        <video id="input_video"></video>
+        <canvas id="output_canvas" width="640" height="480"></canvas>
+        <div class="overlay" id="screen-overlay"></div>
+    </div>
+
+    <div id="status-panel">
+        <div class="status-box">Status: <span id="gaze-status">Initializing...</span></div>
+        <div class="status-box">Warnings: <span id="warning-count">0</span> / 3</div>
+        
+        <h3 id="safe-msg">All Good</h3>
+        <h3 id="warning-msg">⚠️ WARNING: KEEP EYE CONTACT</h3>
+        <h1 id="reject-msg">🚫 CANDIDATE REJECTED</h1>
+    </div>
+
+    <script>
+        // --- CONFIGURATION ---
+        const WARNING_THRESHOLD = 30; // Frames (approx 1-2 seconds) to trigger warning
+        const LEFT_EYE_INDICES = [33, 133, 159, 145]; // Inner, Outer, Top, Bottom
+        const RIGHT_EYE_INDICES = [362, 263, 386, 374];
+        const IRIS_INDICES = [468, 473]; // Left Iris Center, Right Iris Center
+
+        // --- STATE VARIABLES ---
+        let lookAwayCounter = 0;
+        let warningCount = 0;
+        let isRejected = false;
+
+        const videoElement = document.getElementById('input_video');
+        const canvasElement = document.getElementById('output_canvas');
+        const canvasCtx = canvasElement.getContext('2d');
+        const statusText = document.getElementById('gaze-status');
+        const warningEl = document.getElementById('warning-count');
+        const overlay = document.getElementById('screen-overlay');
+        
+        const safeMsg = document.getElementById('safe-msg');
+        const warnMsg = document.getElementById('warning-msg');
+        const rejectMsg = document.getElementById('reject-msg');
+
+        // --- MEDIAPIPE SETUP ---
+        const faceMesh = new FaceMesh({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`;
+        }});
+
+        faceMesh.setOptions({
+            maxNumFaces: 1,
+            refineLandmarks: true, // Crucial for Iris tracking
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+
+        faceMesh.onResults(onResults);
+
+        // --- CAMERA SETUP ---
+        const camera = new Camera(videoElement, {
+            onFrame: async () => {
+                if(!isRejected) await faceMesh.send({image: videoElement});
+            },
+            width: 640,
+            height: 480
+        });
+        camera.start();
+
+        // --- MAIN LOGIC LOOP ---
+        function onResults(results) {
+            canvasCtx.save();
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+            canvasCtx.drawImage(results.image, 0, 0, canvasElement.width, canvasElement.height);
+
+            if (results.multiFaceLandmarks && results.multiFaceLandmarks.length > 0) {
+                const landmarks = results.multiFaceLandmarks[0];
+
+                // 1. Draw Iris for visual feedback (Green dots)
+                drawPoint(landmarks[468], 'green'); // Left Iris
+                drawPoint(landmarks[473], 'green'); // Right Iris
+
+                // 2. Check Horizontal Gaze (Left/Right)
+                // We use the ratio of the iris position between the inner and outer eye corners
+                const leftRatio = getHorizontalRatio(landmarks, 33, 133, 468);
+                const rightRatio = getHorizontalRatio(landmarks, 362, 263, 473);
+                
+                // Average ratio (0.0 = Looking Left, 1.0 = Looking Right, 0.5 = Center)
+                const avgRatio = (leftRatio + rightRatio) / 2;
+
+                // 3. Determine if looking away
+                // Thresholds: adjust these if needed. 0.35 - 0.65 is usually "Center"
+                let lookingAway = false;
+                if (avgRatio > 0.58) {
+                    statusText.innerText = "Looking LEFT (Screen/Notes)";
+                    lookingAway = true;
+                } else if (avgRatio < 0.42) {
+                    statusText.innerText = "Looking RIGHT (Screen/Notes)";
+                    lookingAway = true;
+                } else {
+                    statusText.innerText = "Focused (Center)";
+                    lookingAway = false;
+                }
+
+                // 4. Warning System Logic
+                if (lookingAway) {
+                    lookAwayCounter++;
+                    // Draw red box around face if looking away
+                    overlay.style.border = "10px solid red";
+                } else {
+                    lookAwayCounter = 0; // Reset if they look back
+                    overlay.style.border = "0px solid red";
+                    if(warningCount < 3) resetUI();
+                }
+
+                // Trigger Warning if threshold met
+                if (lookAwayCounter > WARNING_THRESHOLD) {
+                    issueWarning();
+                    lookAwayCounter = 0; // Reset counter to avoid rapid-fire warnings
+                }
+
+            } else {
+                statusText.innerText = "No Face Detected!";
+                // Optionally handle no-face as a violation too
+            }
+            canvasCtx.restore();
+        }
+
+        // --- HELPER FUNCTIONS ---
+
+        // Calculate where the iris is horizontally (0 to 1)
+        function getHorizontalRatio(landmarks, innerIdx, outerIdx, irisIdx) {
+            const inner = landmarks[innerIdx];
+            const outer = landmarks[outerIdx];
+            const iris = landmarks[irisIdx];
+
+            // Calculate total eye width distance
+            const eyeWidth = Math.sqrt(
+                Math.pow(outer.x - inner.x, 2) + 
+                Math.pow(outer.y - inner.y, 2)
+            );
+
+            // Calculate distance from inner corner to iris
+            const distToIris = Math.sqrt(
+                Math.pow(iris.x - inner.x, 2) + 
+                Math.pow(iris.y - inner.y, 2)
+            );
+
+            // Ratio: how far is the iris along the eye width?
+            return distToIris / eyeWidth;
+        }
+
+        function issueWarning() {
+            if (isRejected) return;
+            
+            warningCount++;
+            warningEl.innerText = warningCount;
+
+            // UI Updates based on Strike Count
+            safeMsg.style.display = 'none';
+            warnMsg.style.display = 'block';
+
+            if (warningCount >= 3) {
+                isRejected = true;
+                rejectMsg.style.display = 'block';
+                warnMsg.style.display = 'none';
+                statusText.innerText = "SESSION TERMINATED";
+                
+                // Stop Camera
+                videoElement.srcObject.getTracks().forEach(track => track.stop());
+                alert("Maximum warnings reached. Candidate Rejected.");
+            } else {
+                // Play a beep sound (Optional)
+                // let audio = new Audio('beep.mp3'); audio.play();
+                alert(`Warning ${warningCount}: Please look at the camera!`);
+            }
+        }
+
+        function resetUI() {
+            safeMsg.style.display = 'block';
+            warnMsg.style.display = 'none';
+        }
+
+        function drawPoint(point, color) {
+            const x = point.x * canvasElement.width;
+            const y = point.y * canvasElement.height;
+            canvasCtx.fillStyle = color;
+            canvasCtx.beginPath();
+            canvasCtx.arc(x, y, 3, 0, 2 * Math.PI);
+            canvasCtx.fill();
+        }
+    </script>
+</body>
+</html>
